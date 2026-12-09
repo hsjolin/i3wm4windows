@@ -93,6 +93,11 @@ internal static class Win32
     [DllImport("kernel32.dll")]
     public static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS status);
 
+    /// <summary>The system's OEM code page — what console commands
+    /// write their output in (850 on a Swedish system).</summary>
+    [DllImport("kernel32.dll")]
+    public static extern uint GetOEMCP();
+
     public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
     public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
 

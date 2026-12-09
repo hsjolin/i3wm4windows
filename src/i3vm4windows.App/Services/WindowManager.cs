@@ -54,6 +54,13 @@ internal sealed class WindowManager : IDisposable
     /// </summary>
     private readonly HashSet<long> _movedMonitors = new();
     private readonly HashSet<long> _hiddenByUs = new();
+    /// <summary>Display-change events not yet settled by a refresh; the
+    /// refresh they belong to runs in display-resync mode.</summary>
+    private int _displayChanges;
+    /// <summary>Where an unmanaged window last belonged, by handle, with
+    /// when it left — a window that a display reconfiguration hid and
+    /// re-shows rejoins its last workspace, not the active one.</summary>
+    private readonly Dictionary<long, (int Index, DateTime At)> _lastWorkspaces = new();
     /// <summary>
     /// The workspace a scratchpad window was last shown on, by window
     /// handle; toggle decisions compare it with the active workspace.
@@ -110,7 +117,12 @@ internal sealed class WindowManager : IDisposable
         _refreshTimer.Tick += (_, _) =>
         {
             _refreshTimer.Stop();
-            RefreshWindows();
+            var resync = _displayChanges > 0;
+            RefreshWindows(resyncDisplays: resync);
+            if (resync)
+            {
+                _displayChanges--;
+            }
         };
         _winEventDelegate = OnWinEvent;
     }
@@ -177,7 +189,11 @@ internal sealed class WindowManager : IDisposable
 
         // SystemEvents may deliver the event on a thread that is not ours;
         // the refresh touches dispatcher-affine state, so it runs on ours.
-        _refreshTimer.Dispatcher.BeginInvoke(DebounceRefresh);
+        _refreshTimer.Dispatcher.BeginInvoke(() =>
+        {
+            _displayChanges++;
+            DebounceRefresh();
+        });
     }
 
     /// <summary>Restarts the refresh timer so it fires once changes settle.</summary>
@@ -205,7 +221,7 @@ internal sealed class WindowManager : IDisposable
         AppLog.Info($"drag: released 0x{handle:X} from the tiling");
     }
 
-    public void RefreshWindows()
+    public void RefreshWindows(bool resyncDisplays = false)
     {
         if (_disposed)
         {
@@ -216,7 +232,15 @@ internal sealed class WindowManager : IDisposable
         {
             ForgetDeadWindows();
             ReconcileMonitors();
-            ReassignWindows();
+            if (!resyncDisplays)
+            {
+                // In display-resync mode the windows keep their workspaces:
+                // the workspaces move to the displays (ReconcileMonitors),
+                // never the other way around. Where a window physically
+                // landed during the reconfiguration is not a choice.
+                ReassignWindows();
+            }
+
             ReconcileUserWindowChanges();
             DiscoverNewWindows();
             ApplyLayout();
@@ -469,6 +493,7 @@ internal sealed class WindowManager : IDisposable
             Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE);
 
         _floatedByUser.Remove(handle);
+        _lastWorkspaces.Remove(handle);
         _workspaces.AddWindow(handle, ActiveMonitor().DeviceName);
         _managedHandles.Add(handle);
         _placements.Remove(handle);
@@ -967,14 +992,23 @@ internal sealed class WindowManager : IDisposable
                     !_hiddenByUs.Contains(handle) &&
                     !Win32.IsIconic(hwnd))
                 {
+                    var owner = _workspaces.FindOwner(handle);
                     // A closing window is often hidden before it is
                     // destroyed; note the lost focus now, or the destroy
                     // event finds it already unmanaged and the focus is
                     // never handed back.
-                    if (_workspaces.FindOwner(handle)?.FocusedWindowHandle == handle)
+                    if (owner?.FocusedWindowHandle == handle)
                     {
                         _deadForegroundHandle = handle;
-                        _deadForegroundWorkspace = _workspaces.FindOwner(handle)?.Index;
+                        _deadForegroundWorkspace = owner?.Index;
+                    }
+
+                    // Remember where it belonged: a window that a
+                    // display reconfiguration hid and re-shows rejoins
+                    // its last workspace, not the active one.
+                    if (owner is not null)
+                    {
+                        _lastWorkspaces[handle] = (owner.Index, DateTime.Now);
                     }
 
                     UnmanageWindow(handle);
@@ -1324,6 +1358,15 @@ internal sealed class WindowManager : IDisposable
             }
         }
 
+        foreach (var (handle, last) in _lastWorkspaces.ToList())
+        {
+            if (!Win32.IsWindow(new IntPtr(handle)) ||
+                DateTime.Now - last.At >= TimeSpan.FromSeconds(30))
+            {
+                _lastWorkspaces.Remove(handle);
+            }
+        }
+
         // A closed scratchpad window's next life is a new window: the
         // appearing pass takes it again.
         foreach (var handle in _scratchpadSeen.ToList())
@@ -1397,6 +1440,52 @@ internal sealed class WindowManager : IDisposable
             if (orphanedActive is int moved && _workspaces.TryGet(moved)?.OutputName == primary)
             {
                 _workspaces.SetActiveOn(primary, moved);
+            }
+        }
+
+        // Displays that connected without any workspace bound to them
+        // inherit the highest-numbered existing workspaces instead of
+        // getting fresh ones: plugging in two displays moves the two
+        // highest-numbered workspaces there. Workspaces that are active
+        // on a display that is still connected stay where they are, and
+        // only displays left over get a fresh workspace below.
+        var boundOutputs = new HashSet<string>(
+            _workspaces.OutputBindings.Values, StringComparer.OrdinalIgnoreCase);
+        var freshDisplays = devices.Where(device => !boundOutputs.Contains(device)).ToList();
+        if (freshDisplays.Count > 0)
+        {
+            var activeOnConnected = _workspaces.OutputBindings
+                .Where(pair => devices.Contains(pair.Value) &&
+                    _workspaces.GetActiveIndex(pair.Value) == pair.Key)
+                .Select(pair => pair.Key)
+                .ToHashSet();
+            var movable = _workspaces.OutputBindings
+                .Where(pair => devices.Contains(pair.Value) && !activeOnConnected.Contains(pair.Key))
+                .OrderByDescending(pair => pair.Key)
+                .Take(freshDisplays.Count)
+                .ToList();
+
+            for (var i = 0; i < movable.Count; i++)
+            {
+                var (index, _) = movable[i];
+                var display = freshDisplays[i];
+                _workspaces.Bind(index, display);
+                _workspaces.SetActiveOn(display, index);
+                if (_workspaces.TryGet(index) is { } workspace)
+                {
+                    // A new display can have another DPI: the windows
+                    // restart from equal weights, and the first layout
+                    // does not adopt the Windows-moved extent.
+                    foreach (var handle in workspace.WindowHandles)
+                    {
+                        _workspaces.ResetUserResize(handle);
+                        _movedMonitors.Add(handle);
+                    }
+
+                    ShowAllWindows(index);
+                }
+
+                AppLog.Info($"display {display}: workspace {index} moved to it");
             }
         }
 
@@ -1536,6 +1625,26 @@ internal sealed class WindowManager : IDisposable
 
             if (!IsTileable(hwnd, requireVisible: true))
             {
+                return true;
+            }
+
+            // A window the display reconfiguration hid and re-shows — or
+            // that its app hid while the reconfiguration was in flight —
+            // rejoins its last workspace; a window's workspace does not
+            // change because a display did.
+            if (_lastWorkspaces.TryGetValue(handle, out var last) &&
+                DateTime.Now - last.At < TimeSpan.FromSeconds(30))
+            {
+                _lastWorkspaces.Remove(handle);
+                var output = _workspaces.TryGet(last.Index)?.OutputName ?? MonitorFor(hwnd).DeviceName;
+                _workspaces.AddWindowTo(last.Index, handle, output);
+                _managedHandles.Add(handle);
+                if (_workspaces.GetActiveIndex(output) != last.Index)
+                {
+                    Win32.ShowWindow(hwnd, Win32.SW_HIDE);
+                    _hiddenByUs.Add(handle);
+                }
+
                 return true;
             }
 

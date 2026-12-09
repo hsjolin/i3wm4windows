@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Interop;
@@ -443,7 +444,9 @@ internal sealed class WorkspaceBar : IDisposable
 
     /// <summary>
     /// Runs one status command through cmd.exe, so pipes and scripts
-    /// work, and returns its first line of output.
+    /// work, and returns its first line of output. Console commands
+    /// write in the OEM code page (850 on a Swedish system), so that is
+    /// what the output decodes as — otherwise åäö comes out wrong.
     /// </summary>
     private static async Task<string> RunCommand(string command)
     {
@@ -455,6 +458,8 @@ internal sealed class WorkspaceBar : IDisposable
                 Arguments = "/c " + command,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
+                StandardOutputEncoding = ConsoleEncoding,
+                StandardErrorEncoding = ConsoleEncoding,
                 UseShellExecute = false,
                 CreateNoWindow = true,
             };
@@ -470,6 +475,23 @@ internal sealed class WorkspaceBar : IDisposable
         {
             AppLog.Warn($"bar command failed ({command}): {error.Message}");
             return "";
+        }
+    }
+
+    /// <summary>The OEM code page of the system, what console commands
+    /// write their output in.</summary>
+    private static readonly Encoding ConsoleEncoding = CreateConsoleEncoding();
+
+    private static Encoding CreateConsoleEncoding()
+    {
+        try
+        {
+            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+            return Encoding.GetEncoding((int)Win32.GetOEMCP());
+        }
+        catch
+        {
+            return Encoding.UTF8;
         }
     }
 
