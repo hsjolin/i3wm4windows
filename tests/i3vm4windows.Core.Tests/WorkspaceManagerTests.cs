@@ -353,6 +353,27 @@ public sealed class WorkspaceManagerTests
     }
 
     [Fact]
+    public void FocusTab_FocusesTheTabAtIndex()
+    {
+        var manager = new WorkspaceManager();
+        manager.AddWindow(100, "a");
+        manager.AddWindow(200, "a");
+        manager.AddWindow(300, "a");
+        manager.SetLayoutMode("a", LayoutMode.Tabbed);
+        manager.SetFocusedWindow(100);
+
+        Assert.True(manager.FocusTab("a", 2));
+        Assert.Equal(300, manager.ActiveOn("a").FocusedWindowHandle);
+
+        Assert.True(manager.FocusTab("a", 0));
+        Assert.Equal(100, manager.ActiveOn("a").FocusedWindowHandle);
+
+        // Outside the tab order: no tab to focus.
+        Assert.False(manager.FocusTab("a", 3));
+        Assert.False(manager.FocusTab("a", -1));
+    }
+
+    [Fact]
     public void FocusedIsTabbed_ReflectsTheLayoutMode()
     {
         var manager = new WorkspaceManager();

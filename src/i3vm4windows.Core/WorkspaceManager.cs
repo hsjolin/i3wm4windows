@@ -263,6 +263,22 @@ public sealed class WorkspaceManager
         _engine.FocusRelative(ActiveOn(outputName), offset);
 
     /// <summary>
+    /// Focuses the window at the given position of the output's tab order,
+    /// like clicking a tab in the bar. False when there is no tab there.
+    /// </summary>
+    public bool FocusTab(string outputName, int tabIndex)
+    {
+        var tabs = _engine.TabbedWindows(ActiveOn(outputName));
+        if (tabIndex < 0 || tabIndex >= tabs.Count)
+        {
+            return false;
+        }
+
+        ActiveOn(outputName).FocusedWindowHandle = tabs[tabIndex];
+        return true;
+    }
+
+    /// <summary>
     /// Moves the focused window of the output's active workspace within its
     /// parent split by <paramref name="offset"/> slots.
     /// </summary>

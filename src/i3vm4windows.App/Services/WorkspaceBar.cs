@@ -69,9 +69,16 @@ internal sealed class WorkspaceBar : IDisposable
     private bool _statusRunning;
     private bool _disposed;
 
+    /// <summary>A click on a tab of a display's strip: the display's
+    /// name and the tab's index in the tab order.</summary>
+    public Action<string, int>? TabClicked { get; set; }
+
     /// <summary>One strip per display.</summary>
     private sealed class Bar : IDisposable
     {
+        /// <summary>The display the strip belongs to; a tab click names
+        /// its workspace through it.</summary>
+        public required string Output { get; init; }
         public required Window Window { get; init; }
         public required WebView2 View { get; init; }
 
@@ -126,8 +133,7 @@ internal sealed class WorkspaceBar : IDisposable
 
     public WorkspaceBar(BarConfig config)
     {
-        _config = config;
-        _fontSize = config.FontSize;
+        _config = config;        _fontSize = config.FontSize;
         // A comma-separated family list becomes a CSS list with each
         // family quoted, so "Segoe UI, Segoe UI Emoji" works in the page.
         _fontFamilyCss = string.Join(", ", config.BarFont
@@ -520,6 +526,7 @@ internal sealed class WorkspaceBar : IDisposable
 
         _bars[output] = bar = new Bar
         {
+            Output = output,
             Window = window,
             View = view,
         };
@@ -584,15 +591,23 @@ internal sealed class WorkspaceBar : IDisposable
         }
     }
 
-    /// <summary>A click on a status cell: the page posts {click: index};
-    /// the cell's onclick command runs.</summary>
-    private static void OnBarMessage(Bar bar, CoreWebView2WebMessageReceivedEventArgs args)
+    /// <summary>A click on the page: a status cell posts {click: index}
+    /// and its onclick command runs; a tab posts {tab: index} and the
+    /// TabClicked event fires with the display's name.</summary>
+    private void OnBarMessage(Bar bar, CoreWebView2WebMessageReceivedEventArgs args)
     {
         try
         {
             // WebMessageAsJson: the page posts objects, and
             // TryGetWebMessageAsString throws E_BOUNDS for those.
             using var message = System.Text.Json.JsonDocument.Parse(args.WebMessageAsJson);
+            if (message.RootElement.TryGetProperty("tab", out var tab) &&
+                tab.ValueKind == System.Text.Json.JsonValueKind.Number)
+            {
+                TabClicked?.Invoke(bar.Output, tab.GetInt32());
+                return;
+            }
+
             if (message.RootElement.TryGetProperty("click", out var click) &&
                 click.ValueKind == System.Text.Json.JsonValueKind.Number)
             {
@@ -679,6 +694,7 @@ internal sealed class WorkspaceBar : IDisposable
               max-width: {{TabMaxWidth.ToString(CultureInfo.InvariantCulture)}}px;
               padding: 2px 10px; margin: 2px;
               white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+              cursor: pointer;
             }
             .active { background: #fff; color: #000; }
             .slot { white-space: nowrap; }
@@ -701,7 +717,14 @@ internal sealed class WorkspaceBar : IDisposable
 
             function render(m) {
               chipsEl.replaceChildren(...m.chips.map(c => cell('chip' + (c.active ? ' active' : ''), c.label)));
-              tabsEl.replaceChildren(...m.tabs.map(t => cell('tab' + (t.active ? ' active' : ''), t.title)));
+              tabsEl.replaceChildren(...m.tabs.map((t, i) => {
+                // The title attribute shows the full window title on
+                // hover — the cell itself clips it with an ellipsis.
+                const d = cell('tab' + (t.active ? ' active' : ''), t.title);
+                d.title = t.title;
+                d.addEventListener('click', () => window.chrome.webview.postMessage({ tab: i }));
+                return d;
+              }));
               statusEl.replaceChildren(...m.status.map(s => cell('slot', s.text)));
               m.status.forEach((s, i) => {
                 const d = statusEl.children[i];

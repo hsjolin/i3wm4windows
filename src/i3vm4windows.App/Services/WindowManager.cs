@@ -107,6 +107,9 @@ internal sealed class WindowManager : IDisposable
         _workspaces.DefaultLayoutMode = _options.DefaultLayoutMode;
         _barConfig = bar ?? new BarConfig();
         _bar = new WorkspaceBar(_barConfig);
+        // A click on a tab of a display's bar switches to that tab, like
+        // clicking a tab of i3's tabbed layout.
+        _bar.TabClicked += OnBarTabClicked;
         _ownProcessId = (uint)Environment.ProcessId;
         _dispatcher = Dispatcher.CurrentDispatcher;
         _mouseProc = OnMouseEvent;
@@ -877,6 +880,27 @@ internal sealed class WindowManager : IDisposable
         return _workspaces.TabbedWindows(deviceName)
             .Select(handle => new BarTab(TitleOf(handle), handle == focused))
             .ToList();
+    }
+
+    /// <summary>
+    /// A click on a tab of a display's bar: the tabbed container shows
+    /// and focuses that window, like the focus commands do.
+    /// </summary>
+    private void OnBarTabClicked(string output, int index)
+    {
+        if (!_workspaces.FocusTab(output, index))
+        {
+            return;
+        }
+
+        ApplyLayout();
+        if (_workspaces.ActiveOn(output).FocusedWindowHandle is { } handle)
+        {
+            ActivateForeground(handle);
+        }
+
+        WarpCursorToWorkspace(output);
+        NotifyBar(output);
     }
 
     /// <summary>
