@@ -1009,6 +1009,7 @@ internal sealed class WindowManager : IDisposable
                     if (owner is not null)
                     {
                         _lastWorkspaces[handle] = (owner.Index, DateTime.Now);
+                        AppLog.Info($"hidden by its app: 0x{handle:X} left workspace {owner.Index}");
                     }
 
                     UnmanageWindow(handle);
@@ -1420,6 +1421,13 @@ internal sealed class WindowManager : IDisposable
 
         var primary = PrimaryMonitor().DeviceName;
 
+        // Displays that vanished leave their workspaces orphaned: the
+        // workspaces move to the primary — their windows never change
+        // workspace — and hide there until the user switches to them.
+        // The display the user is left watching keeps its own active
+        // workspace; only when it has none does the lowest-numbered
+        // orphaned one take over the view.
+        var orphaned = new List<int>();
         foreach (var output in _workspaces.OutputBindings.Values.Distinct().ToList())
         {
             if (devices.Contains(output))
@@ -1427,19 +1435,56 @@ internal sealed class WindowManager : IDisposable
                 continue;
             }
 
-            var orphanedActive = _workspaces.GetActiveIndex(output);
             foreach (var (index, binding) in _workspaces.OutputBindings)
             {
                 if (string.Equals(binding, output, StringComparison.OrdinalIgnoreCase))
                 {
                     _workspaces.Bind(index, primary);
+                    orphaned.Add(index);
                 }
             }
 
             _workspaces.ClearActive(output);
-            if (orphanedActive is int moved && _workspaces.TryGet(moved)?.OutputName == primary)
+        }
+
+        if (orphaned.Count > 0)
+        {
+            var shownIndex = _workspaces.GetActiveIndex(primary);
+            var showing = shownIndex is int shown &&
+                _workspaces.TryGet(shown)?.OutputName == primary
+                ? shown
+                : orphaned.Min();
+            if (shownIndex is null || showing != shownIndex)
             {
-                _workspaces.SetActiveOn(primary, moved);
+                _workspaces.SetActiveOn(primary, showing);
+            }
+
+            foreach (var index in orphaned.OrderBy(index => index))
+            {
+                if (_workspaces.TryGet(index) is not { } workspace)
+                {
+                    continue;
+                }
+
+                if (index == showing)
+                {
+                    ShowAllWindows(index);
+                }
+                else
+                {
+                    foreach (var handle in workspace.WindowHandles)
+                    {
+                        var hwnd = new IntPtr(handle);
+                        if (Win32.IsWindow(hwnd) && !Win32.IsIconic(hwnd) &&
+                            Win32.IsWindowVisible(hwnd))
+                        {
+                            Win32.ShowWindow(hwnd, Win32.SW_HIDE);
+                            _hiddenByUs.Add(handle);
+                        }
+                    }
+                }
+
+                AppLog.Info($"display gone: workspace {index} moved to {primary}");
             }
         }
 
@@ -1645,6 +1690,7 @@ internal sealed class WindowManager : IDisposable
                     _hiddenByUs.Add(handle);
                 }
 
+                AppLog.Info($"re-adopted 0x{handle:X} into workspace {last.Index}");
                 return true;
             }
 
