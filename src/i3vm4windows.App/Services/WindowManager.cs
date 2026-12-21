@@ -57,10 +57,13 @@ internal sealed class WindowManager : IDisposable
     /// <summary>Display-change events not yet settled by a refresh; the
     /// refresh they belong to runs in display-resync mode.</summary>
     private int _displayChanges;
-    /// <summary>Where an unmanaged window last belonged, by handle, with
-    /// when it left — a window that a display reconfiguration hid and
-    /// re-shows rejoins its last workspace, not the active one.</summary>
-    private readonly Dictionary<long, (int Index, DateTime At)> _lastWorkspaces = new();
+    /// <summary>Where an unmanaged window last belonged, by handle — a
+    /// window that its app hid and re-shows rejoins its last workspace,
+    /// not the active one, however long it was hidden.</summary>
+    private readonly Dictionary<long, int> _lastWorkspaces = new();
+    /// <summary>The windows a Win-drag released from the tiling; when
+    /// the drag ends they tile back in where they landed.</summary>
+    private readonly HashSet<long> _draggedFromTiling = new();
     /// <summary>
     /// The workspace a scratchpad window was last shown on, by window
     /// handle; toggle decisions compare it with the active workspace.
@@ -207,9 +210,10 @@ internal sealed class WindowManager : IDisposable
     }
 
     /// <summary>
-    /// Releases the window from the tiling for a mouse drag: a managed
-    /// window becomes floating where it stands (free to join the tiling
-    /// again with floating toggle), an already-floating one stays.
+    /// Releases the window from the tiling for a mouse drag, floating
+    /// for the drag's duration only: when the drag ends,
+    /// <see cref="RestoreFromDragging"/> tiles it back in. An
+    /// already-floating window stays floating.
     /// </summary>
     public void ReleaseForDragging(IntPtr hwnd)
     {
@@ -219,9 +223,41 @@ internal sealed class WindowManager : IDisposable
             return;
         }
 
+        // Floating only while the drag lasts: when it ends, the window
+        // tiles back in where it landed. A window stays floating only
+        // by a rule or by the user's floating toggle.
         UnmanageWindow(handle);
-        _floatedByUser.Add(handle);
+        _draggedFromTiling.Add(handle);
         AppLog.Info($"drag: released 0x{handle:X} from the tiling");
+    }
+
+    /// <summary>
+    /// Tiles the window a drag released back in: it joins the workspace
+    /// that is active where it now sits — the same one when it stayed
+    /// put, the new display's when it crossed over. Nothing happens for
+    /// a window that was already floating, which stays floating.
+    /// </summary>
+    public void RestoreFromDragging(IntPtr hwnd)
+    {
+        var handle = hwnd.ToInt64();
+        if (!_draggedFromTiling.Remove(handle))
+        {
+            return;
+        }
+
+        if (!Win32.IsWindow(hwnd) || !Win32.IsWindowVisible(hwnd))
+        {
+            return;
+        }
+
+        var device = MonitorFor(hwnd).DeviceName;
+        _workspaces.AddWindow(handle, device);
+        _managedHandles.Add(handle);
+        _placements.Remove(handle);
+        _workspaces.ResetUserResize(handle);
+        _movedMonitors.Add(handle);
+        AppLog.Info($"drag: 0x{handle:X} tiled back in on {device}");
+        ApplyLayout();
     }
 
     public void RefreshWindows(bool resyncDisplays = false)
@@ -1027,12 +1063,12 @@ internal sealed class WindowManager : IDisposable
                         _deadForegroundWorkspace = owner?.Index;
                     }
 
-                    // Remember where it belonged: a window that a
-                    // display reconfiguration hid and re-shows rejoins
-                    // its last workspace, not the active one.
+                    // Remember where it belonged: a window that its app
+                    // hid and re-shows rejoins its last workspace, not
+                    // the active one — however long it was hidden.
                     if (owner is not null)
                     {
-                        _lastWorkspaces[handle] = (owner.Index, DateTime.Now);
+                        _lastWorkspaces[handle] = owner.Index;
                         AppLog.Info($"hidden by its app: 0x{handle:X} left workspace {owner.Index}");
                     }
 
@@ -1055,6 +1091,9 @@ internal sealed class WindowManager : IDisposable
                 // foreground to another window (possibly on another
                 // screen), so the model's focus is the reliable signal.
                 var destroyed = hwnd.ToInt64();
+                // A closing window's handle is never reused for its
+                // remembered workspace.
+                _lastWorkspaces.Remove(destroyed);
                 var destroyedOwner = _workspaces.FindOwner(destroyed);
                 if (_managedHandles.Contains(destroyed) &&
                     (destroyedOwner?.FocusedWindowHandle == destroyed ||
@@ -1383,13 +1422,16 @@ internal sealed class WindowManager : IDisposable
             }
         }
 
-        foreach (var (handle, last) in _lastWorkspaces.ToList())
+        foreach (var handle in _lastWorkspaces.Keys.Where(
+                     handle => !Win32.IsWindow(new IntPtr(handle))).ToList())
         {
-            if (!Win32.IsWindow(new IntPtr(handle)) ||
-                DateTime.Now - last.At >= TimeSpan.FromSeconds(30))
-            {
-                _lastWorkspaces.Remove(handle);
-            }
+            _lastWorkspaces.Remove(handle);
+        }
+
+        foreach (var handle in _draggedFromTiling.Where(
+                     handle => !Win32.IsWindow(new IntPtr(handle))).ToList())
+        {
+            _draggedFromTiling.Remove(handle);
         }
 
         // A closed scratchpad window's next life is a new window: the
@@ -1697,24 +1739,24 @@ internal sealed class WindowManager : IDisposable
                 return true;
             }
 
-            // A window the display reconfiguration hid and re-shows — or
-            // that its app hid while the reconfiguration was in flight —
-            // rejoins its last workspace; a window's workspace does not
-            // change because a display did.
-            if (_lastWorkspaces.TryGetValue(handle, out var last) &&
-                DateTime.Now - last.At < TimeSpan.FromSeconds(30))
+            // A window its app hid and re-shows rejoins its last
+            // workspace; a window's workspace does not change because it
+            // was hidden, however long it was hidden. (Closing windows
+            // drop their memory in the destroy event, so a reused handle
+            // never inherits it.)
+            if (_lastWorkspaces.TryGetValue(handle, out var lastIndex))
             {
                 _lastWorkspaces.Remove(handle);
-                var output = _workspaces.TryGet(last.Index)?.OutputName ?? MonitorFor(hwnd).DeviceName;
-                _workspaces.AddWindowTo(last.Index, handle, output);
+                var output = _workspaces.TryGet(lastIndex)?.OutputName ?? MonitorFor(hwnd).DeviceName;
+                _workspaces.AddWindowTo(lastIndex, handle, output);
                 _managedHandles.Add(handle);
-                if (_workspaces.GetActiveIndex(output) != last.Index)
+                if (_workspaces.GetActiveIndex(output) != lastIndex)
                 {
                     Win32.ShowWindow(hwnd, Win32.SW_HIDE);
                     _hiddenByUs.Add(handle);
                 }
 
-                AppLog.Info($"re-adopted 0x{handle:X} into workspace {last.Index}");
+                AppLog.Info($"re-adopted 0x{handle:X} into workspace {lastIndex}");
                 return true;
             }
 

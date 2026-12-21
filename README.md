@@ -196,7 +196,7 @@ configuration file replaces them.
 | Win + Q | Close focused window |
 | Win + X | Move the active workspace to the next monitor; the mouse pointer follows it there |
 | Win + Y | Rescan windows and re-apply layout |
-| Win + Left drag | Move the window under the pointer; a tiled window is released from the tiling (tile it back with `Win+Shift+Space`) |
+| Win + Left drag | Move the window under the pointer; a tiled window floats for the drag's duration and tiles back in where it lands (same display: its workspace; another display: the one active there) |
 | Win + Right drag | Resize the window by the corner nearest the click |
 
 While the app runs, it owns the Win key completely: the Start menu never

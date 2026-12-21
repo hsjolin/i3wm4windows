@@ -8,17 +8,19 @@ namespace i3vm4windows.App.Services;
 /// <summary>
 /// Moves and resizes windows with the mouse while the Win key is held,
 /// AltSnap-style but for the key this app owns: a left drag moves the
-/// window under the pointer (a tiled one is released from the tiling
-/// first, free to be tiled back with floating toggle), a right drag
-/// resizes it by the corner nearest the click. A click without dragging
-/// is replayed to the window, so Win+click behaves normally. The desktop,
-/// the taskbar and this app's own windows are left alone.
+/// window under the pointer, a right drag resizes it by the corner
+/// nearest the click. A tiled window floats only for the drag's
+/// duration — it tiles back in where it lands, so a window stays
+/// floating only by a rule or the user's floating toggle. A click
+/// without dragging is replayed to the window, so Win+click behaves
+/// normally. The desktop, the taskbar and this app's own windows are
+/// left alone.
 /// </summary>
 /// <remarks>
 /// The hook thread only notes the pointer and consumes the events: a
 /// low-level mouse hook must never wait on another process, and
-/// SetWindowPos does. All positioning runs on the dispatcher, where the
-/// drag start's release from the tiling is queued before every move.
+/// SetWindowPos does. All positioning runs on the dispatcher, where
+/// the drag start's release from the tiling is queued before every move.
 /// </remarks>
 internal sealed class WinDragger : IDisposable
 {
@@ -28,6 +30,7 @@ internal sealed class WinDragger : IDisposable
 
     private readonly Func<bool> _winKeyDown;
     private readonly Action<IntPtr> _releaseFromTiling;
+    private readonly Action<IntPtr> _restoreToTiling;
     private readonly Dispatcher _dispatcher;
     private readonly uint _ownProcessId = (uint)Environment.ProcessId;
     private Thread? _thread;
@@ -40,6 +43,9 @@ internal sealed class WinDragger : IDisposable
     // thread and read on the dispatcher, every other field lives on the
     // dispatcher.
     private volatile IntPtr _window;
+    /// <summary>The window this drag released from the tiling, so it can
+    /// tile back in when the drag ends; dispatcher-side.</summary>
+    private IntPtr _dragged;
     private volatile int _pointerX;
     private volatile int _pointerY;
     // Written on the dispatcher, read on the hook thread: volatile, or a
@@ -69,10 +75,12 @@ internal sealed class WinDragger : IDisposable
     public WinDragger(
         Func<bool> winKeyDown,
         Action<IntPtr> releaseFromTiling,
+        Action<IntPtr> restoreToTiling,
         Dispatcher dispatcher)
     {
         _winKeyDown = winKeyDown;
         _releaseFromTiling = releaseFromTiling;
+        _restoreToTiling = restoreToTiling;
         _dispatcher = dispatcher;
     }
 
@@ -172,7 +180,7 @@ internal sealed class WinDragger : IDisposable
 
                         _window = IntPtr.Zero;
                         _dispatcher.BeginInvoke(() =>
-                            EndDrag(replayRight: message == Win32.WM_RBUTTONUP));
+                            EndDrag(replayRight: message == Win32.WM_RBUTTONUP, replayClick: true));
                         return new IntPtr(1);
                 }
             }
@@ -180,9 +188,11 @@ internal sealed class WinDragger : IDisposable
             {
                 // The Win key was released mid-drag: end the drag and
                 // consume the orphaned button event, since the window
-                // never saw the press.
+                // never saw the press. The drag's window tiles back in
+                // like at a normal drag end.
                 _window = IntPtr.Zero;
                 AppLog.Info("drag: the Win key was released mid-drag");
+                _dispatcher.BeginInvoke(() => EndDrag(replayRight: false, replayClick: false));
                 return new IntPtr(1);
             }
         }
@@ -257,6 +267,7 @@ internal sealed class WinDragger : IDisposable
         _leftEdge = _originX - _start.Left < _start.Right - _originX;
         _topEdge = _originY - _start.Top < _start.Bottom - _originY;
 
+        _dragged = target;
         _releaseFromTiling(target);
 
         var className = new StringBuilder(256);
@@ -313,18 +324,29 @@ internal sealed class WinDragger : IDisposable
             Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE);
     }
 
-    private void EndDrag(bool replayRight)
+    private void EndDrag(bool replayRight, bool replayClick)
     {
         if (_moved)
         {
             AppLog.Info($"drag: moved by " +
                 $"({_pointerX - _originX}, {_pointerY - _originY})");
-            return;
+        }
+        else if (replayClick)
+        {
+            // A click without a drag reaches the window like it would have
+            // without the Win key.
+            InjectClick(replayRight);
         }
 
-        // A click without a drag reaches the window like it would have
-        // without the Win key.
-        InjectClick(replayRight);
+        // Whatever the drag did, a window it had released from the tiling
+        // tiles back in where it now sits.
+        var dragged = _dragged;
+        _dragged = IntPtr.Zero;
+        _moved = false;
+        if (dragged != IntPtr.Zero)
+        {
+            _restoreToTiling(dragged);
+        }
     }
 
     /// <summary>Replays the swallowed click at the current pointer position.</summary>

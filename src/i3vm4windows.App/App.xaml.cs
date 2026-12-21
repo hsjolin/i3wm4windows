@@ -100,10 +100,12 @@ public partial class App : System.Windows.Application
         _runtime = new ConfigRuntime(_windowManager, name => SetMode(name), RestartApplication);
 
         // Win + mouse drag moves and resizes windows; only this app can
-        // see the Win key, so it owns the whole gesture.
+        // see the Win key, so it owns the whole gesture. A tiled window
+        // floats for the drag's duration only, then tiles back in.
         _dragger = new WinDragger(
             () => _hotkeyHost.WinKeyDown,
             hwnd => _windowManager?.ReleaseForDragging(hwnd),
+            hwnd => _windowManager?.RestoreFromDragging(hwnd),
             Dispatcher);
         _dragger.Start();
 
