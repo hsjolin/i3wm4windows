@@ -54,9 +54,6 @@ internal sealed class WindowManager : IDisposable
     /// </summary>
     private readonly HashSet<long> _movedMonitors = new();
     private readonly HashSet<long> _hiddenByUs = new();
-    /// <summary>Display-change events not yet settled by a refresh; the
-    /// refresh they belong to runs in display-resync mode.</summary>
-    private int _displayChanges;
     /// <summary>Where an unmanaged window last belonged, by handle — a
     /// window that its app hid and re-shows rejoins its last workspace,
     /// not the active one, however long it was hidden.</summary>
@@ -64,6 +61,11 @@ internal sealed class WindowManager : IDisposable
     /// <summary>The windows a Win-drag released from the tiling; when
     /// the drag ends they tile back in where they landed.</summary>
     private readonly HashSet<long> _draggedFromTiling = new();
+    /// <summary>The display whose workspace owned the last managed
+    /// window with the focus: where the user is working. A new window
+    /// stealing the Win32 foreground on another display does not move
+    /// the user.</summary>
+    private string? _userOutput;
     /// <summary>
     /// The workspace a scratchpad window was last shown on, by window
     /// handle; toggle decisions compare it with the active workspace.
@@ -123,12 +125,7 @@ internal sealed class WindowManager : IDisposable
         _refreshTimer.Tick += (_, _) =>
         {
             _refreshTimer.Stop();
-            var resync = _displayChanges > 0;
-            RefreshWindows(resyncDisplays: resync);
-            if (resync)
-            {
-                _displayChanges--;
-            }
+            RefreshWindows();
         };
         _winEventDelegate = OnWinEvent;
     }
@@ -195,11 +192,7 @@ internal sealed class WindowManager : IDisposable
 
         // SystemEvents may deliver the event on a thread that is not ours;
         // the refresh touches dispatcher-affine state, so it runs on ours.
-        _refreshTimer.Dispatcher.BeginInvoke(() =>
-        {
-            _displayChanges++;
-            DebounceRefresh();
-        });
+        _refreshTimer.Dispatcher.BeginInvoke(DebounceRefresh);
     }
 
     /// <summary>Restarts the refresh timer so it fires once changes settle.</summary>
@@ -260,7 +253,7 @@ internal sealed class WindowManager : IDisposable
         ApplyLayout();
     }
 
-    public void RefreshWindows(bool resyncDisplays = false)
+    public void RefreshWindows()
     {
         if (_disposed)
         {
@@ -271,15 +264,6 @@ internal sealed class WindowManager : IDisposable
         {
             ForgetDeadWindows();
             ReconcileMonitors();
-            if (!resyncDisplays)
-            {
-                // In display-resync mode the windows keep their workspaces:
-                // the workspaces move to the displays (ReconcileMonitors),
-                // never the other way around. Where a window physically
-                // landed during the reconfiguration is not a choice.
-                ReassignWindows();
-            }
-
             ReconcileUserWindowChanges();
             DiscoverNewWindows();
             ApplyLayout();
@@ -1040,7 +1024,18 @@ internal sealed class WindowManager : IDisposable
         switch (eventType)
         {
             case Win32.EVENT_SYSTEM_FOREGROUND:
-                _workspaces.SetFocusedWindow(hwnd.ToInt64());
+                // A managed window gaining the focus also tells where the
+                // user is working: new windows open in that workspace,
+                // wherever on screen they appear. An unmanaged window —
+                // a new one stealing the focus on another display — does
+                // not move the user.
+                var foregroundHandle = hwnd.ToInt64();
+                if (_workspaces.SetFocusedWindow(foregroundHandle) &&
+                    _workspaces.FindOwner(foregroundHandle) is { } focusedOwner)
+                {
+                    _userOutput = focusedOwner.OutputName;
+                }
+
                 break;
 
             case Win32.EVENT_OBJECT_HIDE:
@@ -1608,50 +1603,6 @@ internal sealed class WindowManager : IDisposable
     }
 
     /// <summary>
-    /// Moves windows that were dragged to another display into the workspace
-    /// that is active there.
-    /// </summary>
-    private void ReassignWindows()
-    {
-        foreach (var handle in _managedHandles.ToList())
-        {
-            if (_workspaces.FindOwner(handle) is not { } workspace)
-            {
-                continue;
-            }
-
-            var hwnd = new IntPtr(handle);
-
-            // Hidden windows (workspace members, tabs) follow their
-            // workspace, never their stale physical position: reassigning
-            // them would steal them into whatever workspace replaced the
-            // display they happen to sit on the coordinates of.
-            if (!Win32.IsWindowVisible(hwnd))
-            {
-                continue;
-            }
-
-            var device = MonitorFor(hwnd).DeviceName;
-            if (string.Equals(workspace.OutputName, device, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            _workspaces.RemoveWindow(handle);
-            _workspaces.AddWindow(handle, device);
-            _placements.Remove(handle);
-            _workspaces.ResetUserResize(handle);
-            _movedMonitors.Add(handle);
-
-            // The window joined an active workspace; it must not stay hidden.
-            if (!Win32.IsWindowVisible(hwnd))
-            {
-                Win32.ShowWindow(hwnd, Win32.SW_SHOW);
-            }
-        }
-    }
-
-    /// <summary>
     /// Reacts to windows the user moved or resized manually: a resize along
     /// the window's split axis is applied so sibling windows adapt, and
     /// everything else snaps back to the tiled rectangle.
@@ -1777,8 +1728,9 @@ internal sealed class WindowManager : IDisposable
             }
 
             // New windows join the workspace the user is on, even when the
-            // program opens its window on another display.
-            _workspaces.AddWindow(handle, ActiveMonitor().DeviceName);
+            // program opens its window on another display — and even when
+            // that window steals the Win32 focus first.
+            _workspaces.AddWindow(handle, UserMonitor().DeviceName);
             _managedHandles.Add(handle);
             return true;
         }, IntPtr.Zero);
@@ -1865,6 +1817,17 @@ internal sealed class WindowManager : IDisposable
 
         return PrimaryMonitor();
     }
+
+    /// <summary>
+    /// The display the user is working on: the one whose workspace owned
+    /// the last managed window with the focus. A window opening elsewhere
+    /// — stealing the Win32 foreground on another display — does not move
+    /// the user: new windows join the workspace here.
+    /// </summary>
+    private MonitorInfo UserMonitor() =>
+        _userOutput is { } output && MonitorByName(output) is { } info
+            ? info
+            : ActiveMonitor();
 
     private MonitorInfo MonitorFor(IntPtr hwnd)
     {

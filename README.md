@@ -179,8 +179,11 @@ one rather than the first.
 
 Workspaces are global and each is bound to the display it was created on;
 new workspaces are created on the display that has focus. Each display shows
-the workspace that is active on it. Windows dragged to another display join
-the workspace that is active there after the next rescan (Win+Y or automatic).
+the workspace that is active on it. A window never changes workspace on its
+own: it keeps its workspace through display (re)configurations, a Win-drag
+drops it into the workspace that is active where it lands, and new windows
+open in the workspace the user is on — or the one a `for_window` rule names,
+wherever on screen they appear.
 The bindings below are the built-in default configuration; a user
 configuration file replaces them.
 
